@@ -7,6 +7,11 @@
  * (requestVideoFrameCallback, with a currentTime guard). Recording uses
  * captureStream(0) + requestFrame so each source frame is one output frame
  * instead of a fixed 30fps resample.
+ *
+ * The recording stops at the end of the picture, not at HTMLMediaElement
+ * duration. That duration follows whichever track is longer, so an audio
+ * tail keeps the recorder running after requestVideoFrameCallback has
+ * stopped and the last frame is held for the rest of the audio.
  */
 (function () {
   "use strict";
@@ -60,6 +65,12 @@
     recordFrames: 0,
     recordStartedAt: 0,
     audioTrackCount: 0,
+    pictureEnd: null,
+    pictureToken: 0,
+    frameIntervalMs: 34,
+    lastPresentWall: 0,
+    lastDecoded: 0,
+    sawDecoded: false,
   };
 
   function setStatus(msg, kind) {
@@ -122,6 +133,7 @@
     if (state.recording || state.recordStarting) stopRecording(true);
     cleanupObjectUrl();
     state.objectUrl = URL.createObjectURL(file);
+    beginPictureEndRead(file);
     var v = els.sourceVideo;
     stopFrameLoop();
     v.muted = true;
@@ -273,6 +285,7 @@
       typeof state.captureTrack.requestFrame === "function"
     ) {
       state.recordFrames += 1;
+      state.lastPresentWall = performance.now();
       try {
         state.captureTrack.requestFrame();
       } catch (err) {
@@ -329,15 +342,29 @@
     }
     var mediaTime =
       metadata && isFinite(metadata.mediaTime) ? metadata.mediaTime : v.currentTime;
+    if (state.lastMediaTime >= 0) {
+      var dt = mediaTime - state.lastMediaTime;
+      if (dt > 0.008 && dt < 0.5) {
+        var ms = dt * 1000;
+        state.frameIntervalMs = state.frameIntervalMs
+          ? state.frameIntervalMs * 0.75 + ms * 0.25
+          : ms;
+      }
+    }
     if (Math.abs(mediaTime - state.lastMediaTime) < 1e-4) return;
     state.lastMediaTime = mediaTime;
     drawFrame();
+    if (state.recording) maybeFinishForPicture();
   }
 
   function startFrameLoop() {
     stopFrameLoop();
     state.playing = true;
+    state.lastPresentWall = performance.now();
     scheduleFrame();
+    if (state.recording && typeof els.sourceVideo.requestVideoFrameCallback === "function") {
+      pumpRecordingFrame();
+    }
   }
 
   function primeAudio() {
@@ -451,6 +478,8 @@
     els.sourceVideo.removeAttribute("src");
     els.sourceVideo.load();
     state.layout = null;
+    state.pictureEnd = null;
+    state.pictureToken += 1;
     if (els.dimReadout) {
       els.dimReadout.hidden = true;
       els.dimReadout.textContent = "";
@@ -522,6 +551,130 @@
       } catch (err) {}
     }
     return added;
+  }
+
+  function readRange(file, offset, length) {
+    var end = Math.min(file.size, offset + length);
+    return file.slice(offset, end).arrayBuffer();
+  }
+
+  function fourccAt(view, offset) {
+    return String.fromCharCode(
+      view.getUint8(offset),
+      view.getUint8(offset + 1),
+      view.getUint8(offset + 2),
+      view.getUint8(offset + 3)
+    );
+  }
+
+  // Read only the moov. Phone videos put a large mdat beside it; slicing the
+  // whole file into memory is what makes a long clip fail on a phone.
+  function findMoovArrayBuffer(file) {
+    var offset = 0;
+    function step() {
+      if (offset + 8 > file.size) return Promise.resolve(null);
+      return readRange(file, offset, 16).then(function (header) {
+        if (!header || header.byteLength < 8) return null;
+        var view = new DataView(header);
+        var size = view.getUint32(0);
+        var type = fourccAt(view, 4);
+        var headerLen = 8;
+        if (size === 1) {
+          if (header.byteLength < 16) return null;
+          size = view.getUint32(8) * 4294967296 + view.getUint32(12);
+          headerLen = 16;
+        } else if (size === 0) {
+          size = file.size - offset;
+        }
+        if (!(size >= headerLen)) return null;
+        if (type === "moov") {
+          if (size > 67108864) return null;
+          return readRange(file, offset, size);
+        }
+        offset += size;
+        return step();
+      });
+    }
+    return step();
+  }
+
+  function beginPictureEndRead(file) {
+    var token = ++state.pictureToken;
+    state.pictureEnd = null;
+    findMoovArrayBuffer(file)
+      .then(function (buf) {
+        if (state.pictureToken !== token || !buf) return null;
+        try {
+          return SBSCore.videoPictureEnd(buf);
+        } catch (err) {
+          return null;
+        }
+      })
+      .then(function (end) {
+        if (state.pictureToken !== token) return;
+        if (end && isFinite(end) && end > 0.05) state.pictureEnd = end;
+      })
+      .catch(function () {});
+  }
+
+  function effectivePictureEnd(video) {
+    var end = state.pictureEnd;
+    if (!(end > 0.05) || !isFinite(end)) return null;
+    // Reject a parser result past the element timeline. A shorter result is
+    // the video track ending before the audio, which is the case we want.
+    if (video && isFinite(video.duration) && video.duration > 0 && end > video.duration + 0.25) {
+      return null;
+    }
+    return end;
+  }
+
+  function maybeFinishForPicture() {
+    if (!state.recording || state._stopping || state._finishTimer) return false;
+    var v = els.sourceVideo;
+    var end = effectivePictureEnd(v);
+    if (!end) return false;
+    if (v.currentTime >= end - 0.001) {
+      finishRecordingSoon();
+      return true;
+    }
+    return false;
+  }
+
+  function decodedFrameCount(video) {
+    try {
+      if (video.getVideoPlaybackQuality) {
+        var q = video.getVideoPlaybackQuality();
+        if (q && q.totalVideoFrames) return q.totalVideoFrames;
+      }
+    } catch (err) {}
+    if (typeof video.webkitDecodedFrameCount === "number" && video.webkitDecodedFrameCount) {
+      return video.webkitDecodedFrameCount;
+    }
+    return 0;
+  }
+
+  // If requestVideoFrameCallback stalls while the decoder is still producing
+  // frames (seen on some mobile browsers), keep copying the displayed frame.
+  // Do not invent frames once the decoder itself has stopped.
+  function pumpRecordingFrame() {
+    if (!state.playing || !state.recording) return;
+    state.rafId = requestAnimationFrame(pumpRecordingFrame);
+    var v = els.sourceVideo;
+    if (maybeFinishForPicture()) return;
+    var decoded = decodedFrameCount(v);
+    var advanced = decoded > state.lastDecoded;
+    if (decoded) {
+      state.lastDecoded = decoded;
+      state.sawDecoded = true;
+    }
+    var interval = state.frameIntervalMs || 34;
+    var quietFor = performance.now() - (state.lastPresentWall || 0);
+    if (quietFor < Math.max(80, interval * 2.5)) return;
+    if (state.sawDecoded && !advanced) return;
+    if (Math.abs(v.currentTime - state.lastMediaTime) < 0.0005) return;
+    if (v.readyState < 2 || v.seeking) return;
+    state.lastMediaTime = v.currentTime;
+    drawFrame();
   }
 
   function seekTo(video, time) {
@@ -727,6 +880,10 @@
     state._discardRecording = false;
     state.recordFrames = 0;
     state.recordStartedAt = Date.now();
+    state.frameIntervalMs = 34;
+    state.lastPresentWall = performance.now();
+    state.lastDecoded = 0;
+    state.sawDecoded = false;
     try {
       recorder.start();
     } catch (err) {
@@ -765,15 +922,22 @@
         clearInterval(progressTimer);
         return;
       }
+      if (maybeFinishForPicture()) {
+        clearInterval(progressTimer);
+        return;
+      }
       if (duration && isFinite(duration) && duration > 0) {
-        setProgress((v.currentTime / duration) * 100);
-        // Do not stop early. Only finish if playback itself has ended.
+        var pictureEnd = effectivePictureEnd(v);
+        var span = pictureEnd && pictureEnd > 0 ? pictureEnd : duration;
+        setProgress((v.currentTime / span) * 100);
+        // Duration follows the longer audio track. Stop on the picture end
+        // above; `ended` is only the backstop when the tracks match.
         if (v.ended || (v.paused && v.currentTime >= Math.max(0, duration - 0.001))) {
           clearInterval(progressTimer);
           finishRecordingSoon();
         }
       }
-    }, 200);
+    }, 50);
     state._progressTimer = progressTimer;
 
     state._recordSafety = setTimeout(function () {
@@ -791,11 +955,12 @@
 
   function finishRecordingSoon() {
     if (!state.recording || state._stopping || state._finishTimer) return;
-    // One extra beat so the last presented frame is requested before stop.
+    // One beat so the last requestFrame is ingested. Longer than this holds
+    // the last picture while the audio graph is still producing samples.
     state._finishTimer = setTimeout(function () {
       state._finishTimer = null;
       stopRecording(false);
-    }, 120);
+    }, 40);
   }
 
   function stopRecording(discard) {
@@ -870,6 +1035,9 @@
     },
     get audioTrackCount() {
       return state.audioTrackCount;
+    },
+    get pictureEnd() {
+      return state.pictureEnd;
     },
     get recordMime() {
       return state.recordMime;

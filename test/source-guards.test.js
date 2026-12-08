@@ -9,6 +9,7 @@ const root = path.join(__dirname, "..");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
 const css = fs.readFileSync(path.join(root, "styles.css"), "utf8");
 const app = fs.readFileSync(path.join(root, "app.js"), "utf8");
+const core = fs.readFileSync(path.join(root, "sbs-core.js"), "utf8");
 
 test("css and js cache-bust together so phones pick up the new page", () => {
   const versions = new Set();
@@ -47,4 +48,7 @@ test("recorder follows video frames instead of a fixed 30fps resample", () => {
   assert.doesNotMatch(app, /captureStream\(\s*30\s*\)/);
   assert.match(app, /SBSCore\.drawSBS/);
   assert.match(app, /SBSCore\.STRENGTH/);
+  assert.match(app, /SBSCore\.videoPictureEnd/);
+  assert.match(app, /effectivePictureEnd/);
+  assert.match(core, /function videoPictureEnd/);
 });

@@ -44,6 +44,41 @@ const CASES = [
     fps: 60,
     seconds: 1.5,
   },
+  {
+    // Phone-like H.264 High / AAC in a MOV, long enough that a multi-second
+    // tail would show up. Moov is at the front (faststart).
+    name: "mov-30-8s",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    seconds: 8,
+    ext: "mov",
+    profile: "high",
+    audioRate: 44100,
+    faststart: true,
+  },
+  {
+    // Variable frame timing. The picture must not be cut off at the first gap.
+    name: "vfr-4s",
+    width: 960,
+    height: 540,
+    fps: 60,
+    seconds: 4,
+    vfr: true,
+    profile: "high",
+    faststart: true,
+  },
+  {
+    // Audio continues after the last picture. Moov sits at the end of the file.
+    name: "audio-tail",
+    width: 854,
+    height: 480,
+    fps: 30,
+    seconds: 4,
+    audioSeconds: 7,
+    profile: "high",
+    faststart: false,
+  },
 ];
 
 function run(cmd, args, opts = {}) {
@@ -70,11 +105,8 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function makeFixture(spec) {
-  fs.mkdirSync(fixturesDir, { recursive: true });
-  const frames = Math.round(spec.fps * spec.seconds);
-  const file = path.join(fixturesDir, spec.name + ".mp4");
-  const chain = [
+function sourceChain() {
+  return [
     "drawbox=x=0:y=0:w=iw:h=" + BORDER + ":color=red:t=fill",
     "drawbox=x=0:y=ih-" + BORDER + ":w=iw:h=" + BORDER + ":color=lime:t=fill",
     "drawbox=x=0:y=0:w=" + BORDER + ":h=ih:color=blue:t=fill",
@@ -85,38 +117,63 @@ async function makeFixture(spec) {
     "drawtext=fontfile=" + font + ":text='BOTTOM RIGHT':x=w-tw-36:y=h-th-36:fontsize=28:fontcolor=white",
     "drawtext=fontfile=" + font + ":text='%{n}':x=(w-tw)/2:y=88:fontsize=32:fontcolor=white",
   ].join(",");
-  await run("ffmpeg", [
-    "-y",
-    "-f",
-    "lavfi",
-    "-i",
-    "color=c=black:s=" + spec.width + "x" + spec.height + ":r=" + spec.fps + ":d=" + spec.seconds,
-    "-f",
-    "lavfi",
-    "-i",
-    "sine=frequency=440:sample_rate=48000:duration=" + spec.seconds,
-    "-filter_complex",
-    "[0:v]" + chain + "[bg];color=c=white:s=" + BAR_W + "x40:r=" + spec.fps + "[bar];[bg][bar]overlay=x='48+4*n':y='(H-h)/2':shortest=1[v]",
-    "-map",
-    "[v]",
-    "-map",
-    "1:a",
-    "-frames:v",
-    String(frames),
-    "-c:v",
-    "libx264",
-    "-pix_fmt",
-    "yuv420p",
-    "-c:a",
-    "aac",
-    "-b:a",
-    "128k",
-    "-shortest",
-    "-movflags",
-    "+faststart",
+}
+
+async function makeFixture(spec) {
+  fs.mkdirSync(fixturesDir, { recursive: true });
+  const ext = spec.ext || "mp4";
+  const file = path.join(fixturesDir, spec.name + "." + ext);
+  const audioSeconds = spec.audioSeconds || spec.seconds;
+  const audioRate = spec.audioRate || 48000;
+  const chain = sourceChain();
+  const args = ["-y"];
+  if (spec.vfr) {
+    args.push(
+      "-f", "lavfi", "-i",
+      "color=c=black:s=" + spec.width + "x" + spec.height + ":r=60:d=" + spec.seconds,
+      "-f", "lavfi", "-i",
+      "sine=frequency=440:sample_rate=" + audioRate + ":duration=" + audioSeconds,
+      "-filter_complex",
+      "[0:v]" + chain + "[bg];color=c=white:s=" + BAR_W + "x40:r=60[bar];[bg][bar]overlay=x='48+4*n':y='(H-h)/2':shortest=1,select='not(eq(mod(n\\,4)\\,3))',setpts=PTS[v]",
+      "-map", "[v]", "-map", "1:a",
+      "-fps_mode", "passthrough"
+    );
+  } else {
+      args.push(
+      "-f", "lavfi", "-i",
+      "color=c=black:s=" + spec.width + "x" + spec.height + ":r=" + spec.fps + ":d=" + spec.seconds,
+      "-f", "lavfi", "-i",
+      "sine=frequency=440:sample_rate=" + audioRate + ":duration=" + audioSeconds,
+      "-filter_complex",
+      "[0:v]" + chain + "[bg];color=c=white:s=" + BAR_W + "x40:r=" + spec.fps + "[bar];[bg][bar]overlay=x='48+4*n':y='(H-h)/2':shortest=1[v]",
+      "-map", "[v]", "-map", "1:a"
+    );
+  }
+  args.push("-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k");
+  if (spec.profile) args.push("-profile:v", spec.profile);
+  if (!(spec.audioSeconds > spec.seconds)) args.push("-shortest");
+  if (spec.faststart !== false) args.push("-movflags", "+faststart");
+  args.push(file);
+  await run("ffmpeg", args);
+  const info = await probe(file);
+  const video = (info.streams || []).find((s) => s.codec_type === "video");
+  const audio = (info.streams || []).find((s) => s.codec_type === "audio");
+  const sourceTimes = await frameTimes(file);
+  const sourceDeltas = [];
+  for (let i = 1; i < sourceTimes.length; i++) sourceDeltas.push(sourceTimes[i] - sourceTimes[i - 1]);
+  sourceDeltas.sort((a, b) => a - b);
+  const sourceMedianDt = sourceDeltas.length
+    ? sourceDeltas[Math.floor(sourceDeltas.length / 2)]
+    : 1 / spec.fps;
+  return {
+    ...spec,
     file,
-  ]);
-  return { ...spec, frames, file };
+    frames: video && video.nb_frames ? Number(video.nb_frames) : sourceTimes.length,
+    pictureSeconds: video && video.duration ? Number(video.duration) : spec.seconds,
+    containerSeconds: info.format && info.format.duration ? Number(info.format.duration) : spec.seconds,
+    sourceAudioSeconds: audio && audio.duration ? Number(audio.duration) : null,
+    sourceMedianDt,
+  };
 }
 
 function classify([r, g, b]) {
@@ -522,6 +579,13 @@ async function runCase(browser, serverPort, spec) {
     },
     { timeout: 20000 }
   );
+  await page.waitForFunction(
+    () => {
+      const end = window.__SBS_DEBUG && window.__SBS_DEBUG.pictureEnd;
+      return typeof end === "number" && end > 0.2;
+    },
+    { timeout: 8000 }
+  );
 
   const preview = await measurePreview(page);
   const layout = preview.canvasBox.layout;
@@ -549,7 +613,7 @@ async function runCase(browser, serverPort, spec) {
       const text = document.getElementById("statusText").textContent || "";
       return text.includes("已下载") || text.includes("录制失败") || text.includes("无法");
     },
-    { timeout: 45000 }
+    { timeout: Math.max(45000, ((spec.audioSeconds || spec.seconds) + 20) * 1000) }
   );
   const wallMs = Date.now() - wallStart;
   const status = await page.evaluate(() => document.getElementById("statusText").textContent);
@@ -587,6 +651,7 @@ async function runCase(browser, serverPort, spec) {
         presentedSkips: window.__SBS_DEBUG.presentedSkips,
         audioTrackCount: window.__SBS_DEBUG.audioTrackCount,
         recordMime: window.__SBS_DEBUG.recordMime,
+        pictureEnd: window.__SBS_DEBUG.pictureEnd,
         lastExport: window.__SBS_DEBUG.lastExport,
       },
     };
@@ -630,32 +695,55 @@ async function runCase(browser, serverPort, spec) {
     errors.push("export dimensions " + width + "x" + height + " != layout " + layout.outputW + "x" + layout.outputH);
   }
   const times = await frameTimes(analyzedPath);
+  const pictureSeconds = spec.pictureSeconds || spec.seconds;
   const duration = times.length ? times[times.length - 1] - times[0] : Number(info.format.duration || 0);
   const formatDuration = Number(info.format.duration || duration);
-  if (Math.abs(formatDuration - spec.seconds) > 0.45 && Math.abs(duration - spec.seconds) > 0.45) {
-    errors.push("duration " + formatDuration.toFixed(3) + "s (frames " + duration.toFixed(3) + "s) vs source " + spec.seconds + "s");
+  const lastPts = times.length ? times[times.length - 1] : 0;
+  // Container length follows the picture, within about one frame to 100ms.
+  // A multi-second audio tail used to leave the last frame on screen.
+  if (Math.abs(formatDuration - pictureSeconds) > 0.1) {
+    errors.push(
+      "duration " + formatDuration.toFixed(3) + "s vs source picture " + pictureSeconds.toFixed(3) + "s (span " + duration.toFixed(3) + "s)"
+    );
+  }
+  if (times.length && formatDuration - lastPts > 0.18) {
+    errors.push(
+      "frozen tail: last video timestamp " + lastPts.toFixed(3) + "s but container is " + formatDuration.toFixed(3) + "s"
+    );
+  }
+  const parsedEnd = downloadMeta.debug ? Number(downloadMeta.debug.pictureEnd) : NaN;
+  if (!(Math.abs(parsedEnd - pictureSeconds) < 0.04)) {
+    errors.push("page pictureEnd " + parsedEnd + " vs source video " + pictureSeconds.toFixed(3));
   }
   if (!audio) errors.push("export has no audio stream");
   const volume = audio ? await meanVolume(analyzedPath) : null;
   if (audio && !(volume > -45)) errors.push("audio is silent or too quiet: " + volume + " dB");
-  const audioDuration = audio ? Number(audio.duration || formatDuration) : 0;
-  if (audio && Math.abs(audioDuration - formatDuration) > 0.5 && audio.duration) {
-    errors.push("audio duration " + audioDuration + " vs video " + formatDuration);
+  const audioDuration = audio && audio.duration ? Number(audio.duration) : 0;
+  if (audio && audio.duration && Math.abs(audioDuration - pictureSeconds) > 0.12) {
+    errors.push("audio duration " + audioDuration.toFixed(3) + "s vs source picture " + pictureSeconds.toFixed(3) + "s");
+  }
+  const videoDuration = video && video.duration ? Number(video.duration) : null;
+  if (videoDuration != null && Math.abs(videoDuration - pictureSeconds) > 0.12) {
+    errors.push("video track " + videoDuration.toFixed(3) + "s vs source picture " + pictureSeconds.toFixed(3) + "s");
   }
 
   const deltas = [];
   for (let i = 1; i < times.length; i++) deltas.push(times[i] - times[i - 1]);
   deltas.sort((a, b) => a - b);
-  const expectedDt = 1 / spec.fps;
+  const expectedDt = spec.sourceMedianDt || 1 / spec.fps;
   const medianDt = quantile(deltas, 0.5);
   const p95Dt = quantile(deltas, 0.95);
   const maxDt = deltas.length ? deltas[deltas.length - 1] : null;
   if (!times.length) errors.push("export has no video frames");
   const frameRatio = times.length / spec.frames;
-  if (frameRatio < 0.7 || frameRatio > 1.35) {
+  // VFR clips present some short intervals as one callback, so the export can
+  // have fewer frames than the source while the timestamps still cover the
+  // picture. CFR clips stay close to one output frame per source frame.
+  const minRatio = spec.vfr ? 0.55 : 0.7;
+  if (frameRatio < minRatio || frameRatio > 1.35) {
     errors.push("frame count " + times.length + " vs source " + spec.frames + " (ratio " + frameRatio.toFixed(2) + ")");
   }
-  if (medianDt && Math.abs(medianDt - expectedDt) / expectedDt > 0.45) {
+  if (!spec.vfr && medianDt && Math.abs(medianDt - expectedDt) / expectedDt > 0.45) {
     errors.push("median frame interval " + medianDt.toFixed(4) + "s vs source " + expectedDt.toFixed(4) + "s");
   }
   if (p95Dt && p95Dt > expectedDt * 3.5) {
@@ -675,7 +763,8 @@ async function runCase(browser, serverPort, spec) {
   if (motion) {
     if (motion.detected < times.length * 0.9) errors.push("moving bar missing on " + (times.length - motion.detected) + " frames");
     if (motion.backward > 1) errors.push("moving bar went backwards " + motion.backward + " times");
-    if (motion.maxJump > 4) errors.push("moving bar jumped " + motion.maxJump + " source frames");
+    const jumpLimit = spec.vfr ? 6 : 4;
+    if (motion.maxJump > jumpLimit) errors.push("moving bar jumped " + motion.maxJump + " source frames");
     if (motion.heldRatio > 0.45) {
       errors.push("too many repeated frames (held ratio " + motion.heldRatio.toFixed(2) + ")");
     }
@@ -691,14 +780,25 @@ async function runCase(browser, serverPort, spec) {
   const skips = downloadMeta.debug ? downloadMeta.debug.presentedSkips : null;
   // Headless Chrome can coalesce a few 60fps presentations while the encoder
   // is busy. 24/30fps runs stay at zero. Fail only a large stall.
-  if (typeof skips === "number" && skips > spec.frames * 0.4) {
+  // VFR sources advance the presented-frame counter across gaps. That is the
+  // source timing, not a stall. CFR runs still fail a large skip.
+  if (!spec.vfr && typeof skips === "number" && skips > spec.frames * 0.4) {
     errors.push("presenter skipped " + skips + " source frames");
   }
 
   await page.close();
   return {
     name: spec.name,
-    source: { width: spec.width, height: spec.height, fps: spec.fps, seconds: spec.seconds, frames: spec.frames },
+    source: {
+      width: spec.width,
+      height: spec.height,
+      fps: spec.fps,
+      seconds: spec.seconds,
+      pictureSeconds: spec.pictureSeconds,
+      containerSeconds: spec.containerSeconds,
+      sourceAudioSeconds: spec.sourceAudioSeconds,
+      frames: spec.frames,
+    },
     layout: {
       content: layout.contentW + "x" + layout.contentH,
       eye: layout.eyeW + "x" + layout.eyeH,
@@ -719,6 +819,9 @@ async function runCase(browser, serverPort, spec) {
       width,
       height,
       duration: Number(formatDuration.toFixed(3)),
+      pictureSeconds: Number((spec.pictureSeconds || spec.seconds).toFixed(3)),
+      durationDelta: Number((formatDuration - (spec.pictureSeconds || spec.seconds)).toFixed(3)),
+      lastVideoPts: times.length ? Number(times[times.length - 1].toFixed(3)) : null,
       frames: times.length,
       medianFrameSec: medianDt && Number(medianDt.toFixed(4)),
       p95FrameSec: p95Dt && Number(p95Dt.toFixed(4)),
@@ -773,7 +876,7 @@ async function main() {
   let failed = 0;
   for (const result of results) {
     console.log("\n== " + result.name + " ==");
-    console.log(JSON.stringify({ layout: result.layout, preview: result.preview, export: result.export }, null, 2));
+    console.log(JSON.stringify({ source: result.source, layout: result.layout, preview: result.preview, export: result.export }, null, 2));
     if (result.errors && result.errors.length) {
       failed++;
       console.log("FAILURES:");
